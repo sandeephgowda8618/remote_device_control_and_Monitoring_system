@@ -1,88 +1,116 @@
 """
 TCP server entry point.
-
-Responsibilities:
-  • Bind and listen on HOST:PORT
-  • Spawn a daemon thread per accepted connection → connection_handler
-  • Run the heartbeat loop in a background thread
-  • Start the CLI (imported from controller/cli/cli.py)
-
-Run:
-    python -m controller.server.server
-  or (from project root):
-    python controller/server/server.py
 """
 
-import sys
+from __future__ import annotations
+
 import os
-
-# Allow running directly from the server/ subdirectory
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-
 import socket
+import sys
 import threading
 import time
 
-from controller.config.settings import (
-    HOST, PORT, HEARTBEAT_EVERY_SEC, HEARTBEAT_TIMEOUT_SEC,
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+
+from controller.cli.cli import cli_loop
+from controller.config.server_config import (
+    COMMAND_ACK_TIMEOUT_SEC,
+    COMMAND_MAX_RETRIES,
+    COMMAND_RETRY_INTERVAL_SEC,
+    HEARTBEAT_EVERY_SEC,
+    HEARTBEAT_TIMEOUT_SEC,
+    HOST,
+    PORT,
 )
-from controller.protocol.message_format import make_heartbeat, encode
-from controller.server.connection_handler import handle_device
+from controller.protocol.message_format import encode, make_heartbeat
 from controller.server import device_manager as dm
+from controller.server.command_tracker import (
+    bump_retry,
+    mark_failed,
+    pending_items,
+    snapshot,
+)
+from controller.server.connection_handler import handle_device
+from controller.server.latency_monitor import measure_latency
 from controller.server.logger import log
 
 
-# Send helper 
-def _send(conn: socket.socket, msg: dict):
+def _send(conn: socket.socket, msg: dict) -> bool:
     try:
         conn.sendall(encode(msg))
+        return True
     except Exception:
-        pass
+        return False
 
 
-# Heartbeat loop 
+def _accept_loop(server_sock: socket.socket):
+    while True:
+        conn, addr = server_sock.accept()
+        threading.Thread(target=handle_device, args=(conn, addr), daemon=True).start()
+
 
 def _heartbeat_loop():
-    """Ping every connected device every HEARTBEAT_EVERY_SEC seconds."""
     while True:
         time.sleep(HEARTBEAT_EVERY_SEC)
-
         for dev_id, info in dm.all_devices():
-            _send(info["conn"], make_heartbeat("controller"))
-            log("HB  ", f"→ ping {dev_id}", "yellow")
+            ok = _send(info["conn"], make_heartbeat("controller"))
+            if ok:
+                log("HB", f"ping -> {dev_id}", "cyan")
 
             elapsed = time.time() - info["last_heartbeat"]
             if elapsed > HEARTBEAT_EVERY_SEC + HEARTBEAT_TIMEOUT_SEC:
-                log("HB  ", f"⚠ {dev_id} missed heartbeat ({elapsed:.1f}s)", "red")
                 dm.mark_stale(dev_id)
+                log("HB", f"{dev_id} missed heartbeat ({elapsed:.1f}s)", "red")
 
 
-# Accept loop 
-def _accept_loop(server_sock: socket.socket):
-    """Block-accept new connections and hand each off to a daemon thread."""
+def _retry_loop():
     while True:
-        conn, addr = server_sock.accept()
-        t = threading.Thread(
-            target=handle_device, args=(conn, addr), daemon=True
-        )
-        t.start()
+        time.sleep(COMMAND_RETRY_INTERVAL_SEC)
 
+        for cmd_id, info in pending_items():
+            if info.get("executed") or info.get("failed"):
+                continue
 
-# Main 
+            elapsed = time.time() - info["last_sent"]
+            if elapsed < COMMAND_ACK_TIMEOUT_SEC:
+                continue
+
+            if info["retry_count"] >= COMMAND_MAX_RETRIES:
+                mark_failed(cmd_id, "max retries reached")
+                log("CMD", f"{cmd_id} failed: max retries reached", "red")
+                continue
+
+            conn = dm.get_conn(info["device_id"])
+            if conn is None:
+                continue
+
+            if _send(conn, info["command"]):
+                bump_retry(cmd_id)
+                latency = measure_latency(info["timestamp"])
+                log("CMD", f"retry {cmd_id} to {info['device_id']} (age {latency:.2f}s)", "yellow")
+
 
 def main():
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind((HOST, PORT))
     server.listen(10)
+
     log("BOOT", f"Controller listening on {HOST}:{PORT}", "green")
 
-    threading.Thread(target=_accept_loop,   args=(server,), daemon=True).start()
-    threading.Thread(target=_heartbeat_loop,               daemon=True).start()
+    threading.Thread(target=_accept_loop, args=(server,), daemon=True).start()
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
+    threading.Thread(target=_retry_loop, daemon=True).start()
 
-    # Import here to avoid circular imports at module load time
-    from controller.cli.cli import cli_loop
-    cli_loop()
+    try:
+        cli_loop()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            server.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
