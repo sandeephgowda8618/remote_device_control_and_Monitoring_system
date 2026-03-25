@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -e
 
-python3 -m controller.cli.cli "$@"
+python3 -m controller.cli.cli
